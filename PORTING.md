@@ -88,8 +88,6 @@ Deliberately left out of the port, so that every difference above stays attribut
 - Anchor the namespace pattern; validate `Timestamp` and `StatisticValues` and answer 400.
 - Limit the size of request bodies.
 - Run the container as a non-root user.
-- Cross-compile in the Dockerfile: the release workflow builds `linux/arm64` under QEMU, which
-  is slow for a Rust build.
 
 ## Verification
 
@@ -162,4 +160,4 @@ experiments were measured and rejected: mimalloc used more memory (10 MiB idle, 
 the burst), and `MALLOC_ARENA_MAX=2` made `/batch` ten times slower. The two glibc thresholds
 set in the Dockerfile halved the memory kept after the burst (205 to 95 MiB) at equal latency.
 
-Not run: the gateway against the real CloudWatch API, and the GitHub release workflow.
+Not run: the gateway against the real CloudWatch API, and the two GitHub workflows.

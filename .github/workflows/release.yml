@@ -5,32 +5,30 @@ on:
     types:
       - published
 
+permissions:
+  contents: read
+
 jobs:
   build-and-push:
     name: Build and push Docker Image
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: linux/arm64,linux/amd64
-
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          platforms: linux/arm64,linux/amd64
+        uses: docker/setup-buildx-action@v4
 
+      # Starts from the layers the validation workflow cached on main. Nothing is cached
+      # here: a cache written for a release tag is not available to later releases.
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           push: true
           tags: |
@@ -38,10 +36,9 @@ jobs:
             akazakou/aws-cloudwatch-metrics-http-gateway:latest
           platforms: linux/arm64,linux/amd64
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Update Docker Hub Repository Description
-        uses: peter-evans/dockerhub-description@v4
+        uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
