@@ -78,7 +78,7 @@ async fn uploads_a_full_batch_on_its_own() {
 async fn uploads_nothing_when_no_metric_is_buffered() {
     let cloudwatch = FakeCloudWatch::accepting();
     let buffer = cloudwatch.buffer();
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
 
     buffer.flush().await;
     buffer.add(Vec::new());
@@ -105,7 +105,7 @@ async fn uploads_every_metric_only_once() {
 async fn logs_how_much_a_flush_uploaded() {
     let cloudwatch = FakeCloudWatch::accepting();
     let buffer = cloudwatch.buffer();
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
     buffer.add(vec![
         payload("Orders", "created", 1000),
         payload("Orders", "created", 1),
@@ -129,7 +129,7 @@ async fn logs_how_much_a_flush_uploaded() {
 async fn logs_buffered_and_uploaded_metrics_at_debug_level() {
     let cloudwatch = FakeCloudWatch::accepting();
     let buffer = cloudwatch.buffer();
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
 
     buffer.add(vec![payload("MyApp", "requests", 2)]);
     buffer.flush().await;
@@ -153,7 +153,7 @@ async fn logs_buffered_and_uploaded_metrics_at_debug_level() {
 async fn drops_the_metrics_of_a_rejected_request() {
     let cloudwatch = FakeCloudWatch::rejecting();
     let buffer = cloudwatch.buffer();
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
     buffer.add(vec![payload("MyApp", "requests", 2)]);
 
     buffer.flush().await;
@@ -251,4 +251,34 @@ async fn loses_no_metric_when_requests_and_flushes_run_concurrently() {
 
     let uploaded: usize = metric_counts(&cloudwatch).iter().sum();
     assert_eq!(uploaded, TASKS * PAYLOADS_PER_TASK * METRICS_PER_PAYLOAD);
+}
+
+/// Guards the log capture of the tests themselves. This order of events used to switch the
+/// events off for the capturing test and made the test suite fail at random.
+#[tokio::test]
+async fn captures_events_that_a_thread_without_capture_logged_first() {
+    let logs = Logs::capture();
+    let other = thread::spawn(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.expect("runtime starts").block_on(async {
+            let buffer = FakeCloudWatch::accepting().buffer();
+            buffer.add(vec![payload("Other", "requests", 1)]);
+            buffer.flush().await;
+        });
+    });
+    other.join().expect("other thread finishes");
+
+    let buffer = FakeCloudWatch::accepting().buffer();
+    buffer.add(vec![payload("MyApp", "requests", 2)]);
+    buffer.flush().await;
+
+    let sending = logs.lines_with("Sending metrics to CloudWatch under namespace");
+    assert_eq!(
+        sending.len(),
+        1,
+        "only the lines of this thread are captured"
+    );
+    assert_eq!(sending[0]["namespace"], "MyApp");
 }

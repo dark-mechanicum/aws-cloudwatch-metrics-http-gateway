@@ -149,7 +149,7 @@ async fn fails_to_listen_on_a_port_that_is_taken() {
 
 #[tokio::test]
 async fn serves_until_shutdown_and_then_uploads_what_is_buffered() {
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
     let cloudwatch = FakeCloudWatch::accepting();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
     let listener = listener.expect("a local port is free");
@@ -200,7 +200,7 @@ async fn serves_until_shutdown_and_then_uploads_what_is_buffered() {
 
 #[tokio::test]
 async fn shuts_down_on_sigterm_and_on_sigint_only() {
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
     // One signal after the other, in a single test: a signal reaches every listener in the
     // process, so tests that send signals must not run side by side.
     for (signal, name) in [(Signal::SIGTERM, "SIGTERM"), (Signal::SIGINT, "SIGINT")] {

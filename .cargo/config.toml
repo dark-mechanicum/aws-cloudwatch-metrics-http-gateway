@@ -1,4 +1,5 @@
 [alias]
-# Test coverage of the production code (the test files themselves are left out of the report).
+# Test coverage of the production code: the test files and the standard library, which some
+# Rust installations report as well, are left out of the report.
 # Needs cargo-llvm-cov; add `--branch` on a nightly toolchain for branch coverage.
-coverage = "llvm-cov --ignore-filename-regex (tests|test_support)\\.rs$"
+coverage = "llvm-cov --ignore-filename-regex (tests|test_support)\\.rs$|/rustlib/"

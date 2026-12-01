@@ -97,7 +97,7 @@ Run on 2026-12-01, macOS arm64 and Docker (Linux arm64), Rust 1.96.0.
 cargo build --all-targets --all-features    ok
 cargo clippy --all-targets --all-features   no warnings
 cargo fmt --check                           clean
-cargo test --all-features                   79 passed: 72 unit, 6 process, 1 parity
+cargo test --all-features                   80 passed: 73 unit, 6 process, 1 parity
 ```
 
 **Tests.** Unit tests sit next to each module (`src/tests.rs`, `src/*/tests.rs`). Their expected
@@ -160,4 +160,6 @@ experiments were measured and rejected: mimalloc used more memory (10 MiB idle, 
 the burst), and `MALLOC_ARENA_MAX=2` made `/batch` ten times slower. The two glibc thresholds
 set in the Dockerfile halved the memory kept after the burst (205 to 95 MiB) at equal latency.
 
-Not run: the gateway against the real CloudWatch API, and the two GitHub workflows.
+Not verified: an upload that the real CloudWatch API accepts, and the release workflow. One
+upload with invalid credentials was sent from the Docker image over HTTPS; CloudWatch rejected
+it with `InvalidClientTokenId`, as expected.

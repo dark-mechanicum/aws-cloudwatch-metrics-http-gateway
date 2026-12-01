@@ -242,7 +242,7 @@ async fn answers_not_found_without_a_body_to_head_requests() {
 
 #[tokio::test]
 async fn logs_requests_it_cannot_route() {
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
     let server = Server::start().await;
 
     server.send("PUT", "/batch?x=1", "").await;
@@ -400,7 +400,7 @@ async fn rejects_a_batch_with_invalid_payloads_but_buffers_the_valid_ones() {
 
 #[tokio::test]
 async fn drops_a_request_whose_body_is_cut_short_and_keeps_serving() {
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
     let server = Server::start().await;
     for target in ["/metrics", "/batch"] {
         let head =
@@ -493,7 +493,7 @@ async fn stops_accepting_connections_once_stopped() {
 
 #[tokio::test]
 async fn logs_a_connection_that_does_not_speak_http() {
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
     let server = Server::start().await;
 
     let response = exchange(&mut server.connect().await, "this is not HTTP\r\n\r\n").await;
@@ -510,7 +510,7 @@ async fn logs_a_connection_that_does_not_speak_http() {
 
 #[tokio::test]
 async fn keeps_running_when_accepting_a_connection_fails() {
-    let (logs, _guard) = Logs::capture();
+    let logs = Logs::capture();
     // A UDP socket dressed up as a TCP listener: every attempt to accept on it fails. The
     // datagram makes the socket readable, which is when the server tries to accept.
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local port is free");
