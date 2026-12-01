@@ -6,6 +6,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use ureq::Agent;
 use ureq::http::{Request, Response};
 
@@ -73,11 +75,8 @@ impl Gateway {
     /// Asks the gateway to stop with SIGTERM and returns its exit status and output.
     pub fn stop(mut self) -> Output {
         let process = self.process.take().expect("gateway is running");
-        let killed = Command::new("kill")
-            .args(["-TERM", &process.id().to_string()])
-            .status()
-            .expect("kill runs");
-        assert!(killed.success(), "SIGTERM is delivered");
+        let pid = i32::try_from(process.id()).expect("process id fits a pid");
+        kill(Pid::from_raw(pid), Signal::SIGTERM).expect("SIGTERM is delivered");
         process.wait_with_output().expect("gateway exits")
     }
 }

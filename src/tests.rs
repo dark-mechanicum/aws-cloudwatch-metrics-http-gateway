@@ -4,9 +4,10 @@
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
-use std::process::{self, Command};
 use std::time::Duration;
 
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::SignalKind;
@@ -20,20 +21,13 @@ const GATEWAY: &str = env!("CARGO_CRATE_NAME");
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIET_PERIOD: Duration = Duration::from_millis(50);
 
-/// SIGKILL: the signal that ends a process without asking it.
-const SIGKILL: i32 = 9;
-
 fn variable(value: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
 /// Sends `signal` to this test process, the way an operator or an orchestrator would.
-fn send_to_this_process(signal: &str) {
-    let status = Command::new("kill")
-        .args([signal, &process::id().to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(status.success(), "kill {signal} succeeds");
+fn send_to_this_process(signal: Signal) {
+    kill(Pid::this(), signal).expect("signal is sent");
 }
 
 #[test]
@@ -209,7 +203,7 @@ async fn shuts_down_on_sigterm_and_on_sigint_only() {
     let (logs, _guard) = Logs::capture();
     // One signal after the other, in a single test: a signal reaches every listener in the
     // process, so tests that send signals must not run side by side.
-    for (signal, name) in [("-TERM", "SIGTERM"), ("-INT", "SIGINT")] {
+    for (signal, name) in [(Signal::SIGTERM, "SIGTERM"), (Signal::SIGINT, "SIGINT")] {
         let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
         let premature = tokio::time::timeout(QUIET_PERIOD, &mut shutdown).await;
@@ -228,5 +222,6 @@ async fn shuts_down_on_sigterm_and_on_sigint_only() {
 #[tokio::test]
 #[should_panic(expected = "the signal can be handled by a process")]
 async fn panics_when_asked_to_handle_a_signal_no_process_may_handle() {
-    let _signal = signal_handler(SignalKind::from_raw(SIGKILL));
+    // SIGKILL ends a process without asking it, so nothing can handle it.
+    let _signal = signal_handler(SignalKind::from_raw(Signal::SIGKILL as i32));
 }

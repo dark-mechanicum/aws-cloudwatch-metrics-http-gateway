@@ -24,6 +24,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 
 [dev-dependencies]
 aws-smithy-http-client = { version = "1.5.3", features = ["test-util"] }
+nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["io-util", "test-util"] }
 ureq = { version = "3.5.2", default-features = false }
