@@ -1,8 +1,9 @@
 //! Helpers shared by the unit tests: a CloudWatch API that records uploads instead of
 //! receiving them over the network, and a way to read what a test logged.
 
+use std::cell::RefCell;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use aws_sdk_cloudwatch::Client;
@@ -12,10 +13,10 @@ use aws_sdk_cloudwatch::primitives::DateTime;
 use aws_smithy_http_client::test_util::infallible_client_fn;
 use hyper::StatusCode;
 use serde_json::Value;
-use tracing::Level;
-use tracing::subscriber::DefaultGuard;
+use tracing_subscriber::layer::SubscriberExt;
 
 use crate::buffer::MetricsBuffer;
+use crate::log_levels;
 use crate::payload::MetricsPayload;
 
 /// A flush interval that never elapses during a test, so that a test decides when to flush.
@@ -112,27 +113,44 @@ impl Upload {
     }
 }
 
-/// The log lines written on the current thread while a capture is active.
-#[derive(Clone, Default)]
-pub struct Logs(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    /// The log lines written by the current thread. Every test runs on a thread of its own.
+    static CAPTURED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The log lines written by the current test.
+///
+/// One subscriber serves the whole test process and keeps the lines of each thread apart. A
+/// subscriber per test looks simpler but loses events at random: while only one of them is
+/// alive, tracing asks the first thread that reaches an event whether anyone wants it, and
+/// that thread may belong to a test that captures nothing.
+pub struct Logs;
 
 impl Logs {
-    /// Starts capturing every log line, debug included, until the returned guard is dropped.
-    pub fn capture() -> (Self, DefaultGuard) {
-        let logs = Self::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .without_time()
-            .with_max_level(Level::DEBUG)
-            .with_writer(move || writer.clone())
-            .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+    /// Starts capturing the lines of the current thread, at the levels of `DEBUG=1`.
+    pub fn capture() -> Self {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            let json_lines = tracing_subscriber::fmt::layer()
+                .json()
+                .flatten_event(true)
+                .without_time()
+                .with_writer(|| ThreadWriter);
+            let subscriber = tracing_subscriber::registry()
+                .with(json_lines)
+                .with(log_levels(Some("1".into())));
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other subscriber is installed");
+        });
+        // Events another thread reached while the subscriber was being installed are switched
+        // on here at the latest.
+        tracing::callsite::rebuild_interest_cache();
+        CAPTURED.with_borrow_mut(Vec::clear);
+        Self
     }
 
     pub fn text(&self) -> String {
-        let bytes = self.0.lock().expect("logs lock").clone();
+        let bytes = CAPTURED.with_borrow(Vec::clone);
         String::from_utf8(bytes).expect("logs are UTF-8")
     }
 
@@ -146,9 +164,12 @@ impl Logs {
     }
 }
 
-impl io::Write for Logs {
+/// Appends what is logged to the lines of the thread that logs it.
+struct ThreadWriter;
+
+impl io::Write for ThreadWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().expect("logs lock").extend_from_slice(bytes);
+        CAPTURED.with_borrow_mut(|captured| captured.extend_from_slice(bytes));
         Ok(bytes.len())
     }
 

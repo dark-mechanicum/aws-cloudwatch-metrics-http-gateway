@@ -579,7 +579,7 @@ fn drops_a_metric_with_an_unsupported_timestamp_and_keeps_the_others() {
         json!({}),
     ];
     for timestamp in unsupported {
-        let (logs, _guard) = Logs::capture();
+        let logs = Logs::capture();
         let dropped = datum_with("Timestamp", timestamp.clone());
         let kept = datum_with("MetricName", json!("Neighbour"));
 
