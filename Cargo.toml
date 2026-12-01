@@ -11,7 +11,9 @@ publish = false
 
 [dependencies]
 aws-config = "1.13.4"
-aws-sdk-cloudwatch = "1.146.0"
+# Without the default `rustls` feature, which adds a second, legacy TLS stack (hyper 0.14 with
+# rustls 0.21) that the gateway never uses and that has open security advisories.
+aws-sdk-cloudwatch = { version = "1.146.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", default-features = false, features = ["server", "http1"] }
