@@ -2,8 +2,8 @@
 **
 
 # But not these files...
-!package.json
-!package-lock.json
+!Cargo.toml
+!Cargo.lock
 
 # And not the src directory
 !src/

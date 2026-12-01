@@ -1,10 +1,10 @@
 # CloudWatch Metrics Reporter
 
-This Node.js application sets up an HTTP server that listens for POST requests containing AWS CloudWatch metric data and sends the data to AWS CloudWatch API.
+This application, written in Rust, sets up an HTTP server that listens for POST requests containing AWS CloudWatch metric data and sends the data to AWS CloudWatch API.
 
 ## How It Works
 
-The server listens on the `/metrics` endpoint for POST requests. When it receives a request, it parses the body as JSON and expects it to conform to the `PutMetricDataCommandInput` format required by AWS CloudWatch. If the request is valid, it sends the metric data to CloudWatch using the AWS SDK.
+The server listens on the `/metrics` endpoint for POST requests. When it receives a request, it parses the body as JSON and expects it to conform to the `PutMetricDataCommandInput` format required by AWS CloudWatch. If the request is valid, it answers `202 Accepted` and keeps the metric data in memory. The buffered metric data is sent to CloudWatch using the AWS SDK once per flush interval, and one last time when the server stops.
 
 ## Docker Hub Repository
 
@@ -26,7 +26,8 @@ The source code for this application is available on GitHub. You can clone the r
 ## Supported Environment Variables
 
 - `PORT` [default: 3000] - Port a server will listen
-- `METRICS_FLUSH_INTERVAL` [default: 60000] - How often flush metrics to the AWS CLoudWatch API in Milliseconds
+- `METRICS_FLUSH_INTERVAL` [default: 30000] - How often flush metrics to the AWS CLoudWatch API in Milliseconds
+- `DEBUG` [default: not set] - Set it to any value to enable detailed logging
 
 ## Required AWS Permissions
 
@@ -102,22 +103,26 @@ Example payload for `/batch` endpoint:
     ]
   }
 ]
+```
 
+A request is answered with `400 Bad Request` and a JSON body `{"error": "..."}` that describes every problem when its payload is not valid. For the `/batch` endpoint the valid objects of such a request are still accepted.
+
+## Health Check
+
+`GET /healthcheck` answers `200 OK` while the server is running.
 
 ## Graceful Shutdown
 
-The server can be stopped gracefully by sending a `SIGTERM` or `SIGINT` signal. This will allow the server to finish processing any ongoing requests before shutting down.
+The server can be stopped gracefully by sending a `SIGTERM` or `SIGINT` signal. This will allow the server to finish processing any ongoing requests and to send the buffered metrics to CloudWatch before shutting down.
 
 ## Running the Server Locally
 
-- Node.js installed on your local machine.
+- [Rust](https://www.rust-lang.org/tools/install) installed on your local machine.
 - AWS credentials configured locally, which the AWS SDK can use to authenticate with AWS CloudWatch.
-- Created `.env` file in the project root directory with defined environment variables will be passed to the Docker image
 
 1. Clone the repository to your local machine.
 2. Navigate to the directory where you cloned the repository.
-3. Install the required dependencies by running `npm install`.
-4. Start the server by running `npm dev`
+3. Start the server by running `cargo run --release`
 
 The server will start listening on port 3000 by default, or on the port specified by the `PORT` environment variable if it is set.
 
@@ -126,9 +131,29 @@ If you need more insight into what's happening with your requests and operations
 
 ## Local Docker Development
 
-Create `.env` file with `AWS_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` values to allow run that code in the docker container.
+Create `.env` file with `AWS_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` values to allow run that code in the docker container (see `.env.example`).
+
+```bash
+docker build -t aws-cloudwatch-metrics-http-gateway:latest .
+docker run --rm -p 3000:3000 --env-file .env aws-cloudwatch-metrics-http-gateway:latest
+```
+
+## Tests
+
+`cargo test` runs everything and needs no AWS access:
+
+- Unit tests live next to the code they test, in `src/tests.rs` and `src/*/tests.rs`. They cover payload validation, the HTTP API on a local socket, buffering and uploading against a fake CloudWatch API, configuration, and shutdown.
+- `tests/process.rs` runs the real binary: environment variables, signals, exit codes, and an upload over real HTTP to a local stand-in for CloudWatch.
+- `tests/parity.rs` replays the requests recorded from the original TypeScript gateway in `tests/parity/corpus.json` and compares every response with the recorded one.
+
+Test coverage is measured with [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov):
+
+```bash
+cargo coverage                      # lines, functions and regions
+cargo +nightly coverage --branch    # branches as well, needs a nightly toolchain
+```
 
 ## Notes
 
 - Ensure that your AWS credentials have the necessary permissions to put metric data to CloudWatch.
-- The server logs errors and debug information to the console.
+- The server logs errors and debug information to the console as JSON lines.

@@ -1,0 +1,36 @@
+[package]
+name = "aws-cloudwatch-metrics-http-gateway"
+version = "2.0.0"
+edition = "2024"
+description = "HTTP Gateway to Receive and Process AWS Cloudwatch Metrics"
+authors = ["Andrei Kazakou <a.v.kazakou@gmail.com>"]
+license = "BSD-3-Clause"
+repository = "https://github.com/dark-mechanicum/aws-cloudwatch-metrics-http-gateway"
+keywords = ["AWS", "CloudWatch", "Metrics"]
+publish = false
+
+[dependencies]
+aws-config = "1.13.4"
+aws-sdk-cloudwatch = "1.146.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server-graceful", "http1"] }
+# `float_roundtrip` parses every metric value to the exact same double as the JavaScript gateway did.
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "std"] }
+
+[dev-dependencies]
+aws-smithy-http-client = { version = "1.5.3", features = ["test-util"] }
+nix = { version = "0.32.0", default-features = false, features = ["signal"] }
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["io-util", "test-util"] }
+ureq = { version = "3.5.2", default-features = false }
+
+[profile.release]
+# Whole-program optimisation for a faster and smaller binary, paid for with a slower release build.
+codegen-units = 1
+lto = "thin"
+strip = true

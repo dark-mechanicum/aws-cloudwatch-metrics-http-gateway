@@ -5,46 +5,77 @@ on:
     types:
       - published
 
+permissions:
+  contents: read
+
+env:
+  IMAGE: akazakou/aws-cloudwatch-metrics-http-gateway
+  VERSION: ${{ github.event.release.tag_name }}
+
 jobs:
   build-and-push:
-    name: Build and push Docker Image
+    name: Build and push Docker Image (${{ matrix.arch }})
+    # Each architecture is built on a runner of that architecture
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v7
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Pushes the image of one architecture under its own tag, for example 2.0.0-arm64.
+      # Starts from the layers the validation workflow cached on main. Nothing is cached
+      # here: a cache written for a release tag is not available to later releases.
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}-${{ matrix.arch }}
+          platforms: linux/${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+  publish:
+    name: Publish the multi-platform image
+    needs: build-and-push
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: linux/arm64,linux/amd64
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          platforms: linux/arm64,linux/amd64
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          push: true
-          tags: |
-            akazakou/aws-cloudwatch-metrics-http-gateway:${{ github.event.release.tag_name }}
-            akazakou/aws-cloudwatch-metrics-http-gateway:latest
-          platforms: linux/arm64,linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      # Joins the images of both architectures under the release tag and under latest
+      - name: Publish release and latest tags
+        run: |
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${VERSION}" \
+            --tag "${IMAGE}:latest" \
+            "${IMAGE}:${VERSION}-amd64" \
+            "${IMAGE}:${VERSION}-arm64"
 
       - name: Update Docker Hub Repository Description
-        uses: peter-evans/dockerhub-description@v4
+        uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-          repository: akazakou/aws-cloudwatch-metrics-http-gateway
+          repository: ${{ env.IMAGE }}
           short-description: ${{ github.event.repository.description }}
           enable-url-completion: true
