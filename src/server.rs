@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -25,16 +25,27 @@ use crate::payload::MetricsPayload;
 
 type Response = hyper::Response<Full<Bytes>>;
 
+/// Why a connection has to be given up, for example because its client went away.
+type ConnectionError = Box<dyn std::error::Error + Send + Sync>;
+
+/// What the HTTP API works with: where accepted metrics go, and the limits it enforces.
+pub struct Api {
+    pub buffer: MetricsBuffer,
+    /// The largest request body that is accepted, in bytes.
+    pub max_body_size: usize,
+}
+
+/// How much memory a request takes while it is parsed, for every byte of its body. JSON with
+/// many small objects takes the most: 31 times its size was measured, and the body is still
+/// held as well. The metrics that come out of it take far less.
+const PARSING_BYTES_PER_BODY_BYTE: usize = 32;
+
 /// How long to wait before accepting connections again after accepting one has failed.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Serves the API on `listener` until `shutdown` completes, then waits for the requests that
 /// are still in flight to finish.
-pub async fn serve(
-    listener: TcpListener,
-    buffer: Arc<MetricsBuffer>,
-    shutdown: impl Future<Output = ()>,
-) {
+pub async fn serve(listener: TcpListener, api: Arc<Api>, shutdown: impl Future<Output = ()>) {
     let mut http = http1::Builder::new();
     // The timer enables hyper's header read timeout, which also closes idle connections.
     http.timer(TokioTimer::new());
@@ -59,8 +70,8 @@ pub async fn serve(
         // Setting the option can only fail on a connection that is already gone.
         let _ = stream.set_nodelay(true);
 
-        let buffer = Arc::clone(&buffer);
-        let service = service_fn(move |request| route(request, Arc::clone(&buffer)));
+        let api = Arc::clone(&api);
+        let service = service_fn(move |request| route(request, Arc::clone(&api)));
         let connection = connections.watch(http.serve_connection(TokioIo::new(stream), service));
         tokio::spawn(async move {
             if let Err(error) = connection.await {
@@ -73,18 +84,15 @@ pub async fn serve(
 }
 
 /// Routes are matched on the exact request target, so any query string makes a route unknown.
-async fn route(
-    request: Request<Incoming>,
-    buffer: Arc<MetricsBuffer>,
-) -> Result<Response, hyper::Error> {
+async fn route(request: Request<Incoming>, api: Arc<Api>) -> Result<Response, ConnectionError> {
     let uri = request.uri();
     let response = match (request.method(), uri.path(), uri.query()) {
         (&Method::GET, "/healthcheck", None) => empty_response(StatusCode::OK),
         (&Method::OPTIONS, "/healthcheck" | "/metrics" | "/batch", None) => {
             empty_response(StatusCode::NO_CONTENT)
         }
-        (&Method::POST, "/metrics", None) => accept_metrics(request, &buffer).await?,
-        (&Method::POST, "/batch", None) => accept_batch(request, &buffer).await?,
+        (&Method::POST, "/metrics", None) => accept(request, &api, accept_metrics).await?,
+        (&Method::POST, "/batch", None) => accept(request, &api, accept_batch).await?,
         (method, ..) => {
             warn!(url = %uri, %method, "Invalid request URL or method");
             error_response(StatusCode::NOT_FOUND, "Not Found")
@@ -93,29 +101,66 @@ async fn route(
     Ok(response)
 }
 
-/// `POST /metrics`: the body is a single payload.
-async fn accept_metrics(
+/// Answers a request that carries metrics with what `respond` makes of its body, unless the
+/// request has to be refused before that.
+async fn accept(
     request: Request<Incoming>,
-    buffer: &MetricsBuffer,
-) -> Result<Response, hyper::Error> {
-    let body = request.into_body().collect().await?.to_bytes();
-    Ok(match parse_json(&body) {
+    api: &Api,
+    respond: fn(&[u8], &MetricsBuffer) -> Response,
+) -> Result<Response, ConnectionError> {
+    let body = match read_body(request, api).await? {
+        Ok(body) => body,
+        Err(rejection) => return Ok(rejection),
+    };
+    // Room is set aside for as long as the request is parsed. It is refused only now that the
+    // body has been read, so that the client gets this answer: a server that closes a
+    // connection with unread data resets it.
+    let parsing_bytes = body.len().saturating_mul(PARSING_BYTES_PER_BODY_BYTE);
+    if api.buffer.memory().reserve(parsing_bytes).is_err() {
+        let message = "Not enough memory to buffer more metrics";
+        return Ok(error_response(StatusCode::INSUFFICIENT_STORAGE, message));
+    }
+    let response = respond(&body, &api.buffer);
+    api.buffer.memory().release(parsing_bytes);
+    Ok(response)
+}
+
+/// Reads a request body, or returns the response that refuses a body larger than allowed.
+async fn read_body(
+    request: Request<Incoming>,
+    api: &Api,
+) -> Result<Result<Bytes, Response>, ConnectionError> {
+    match Limited::new(request.into_body(), api.max_body_size)
+        .collect()
+        .await
+    {
+        Ok(body) => Ok(Ok(body.to_bytes())),
+        Err(error) if error.is::<LengthLimitError>() => {
+            let message = format!(
+                "The request body must be at most {} bytes long",
+                api.max_body_size
+            );
+            Ok(Err(error_response(StatusCode::PAYLOAD_TOO_LARGE, &message)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// `POST /metrics`: the body is a single payload.
+fn accept_metrics(body: &[u8], buffer: &MetricsBuffer) -> Response {
+    match parse_json(body) {
         Ok(payload) => buffer_payloads([payload], buffer),
         Err(rejection) => rejection,
-    })
+    }
 }
 
 /// `POST /batch`: the body is an array of payloads.
-async fn accept_batch(
-    request: Request<Incoming>,
-    buffer: &MetricsBuffer,
-) -> Result<Response, hyper::Error> {
-    let body = request.into_body().collect().await?.to_bytes();
-    Ok(match parse_json(&body) {
+fn accept_batch(body: &[u8], buffer: &MetricsBuffer) -> Response {
+    match parse_json(body) {
         Ok(Value::Array(payloads)) => buffer_payloads(payloads, buffer),
         Ok(_) => error_response(StatusCode::BAD_REQUEST, "Expected an array of metrics"),
         Err(rejection) => rejection,
-    })
+    }
 }
 
 /// Parses a request body, or returns the response that rejects it.

@@ -2,6 +2,7 @@
 //! the CloudWatch API in batches.
 
 mod buffer;
+mod memory;
 mod payload;
 mod server;
 #[cfg(test)]
@@ -10,11 +11,13 @@ mod test_support;
 use std::ffi::OsString;
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, io};
 
 use aws_config::BehaviorVersion;
+use aws_sdk_cloudwatch::config::timeout::TimeoutConfig;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
@@ -23,42 +26,67 @@ use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use crate::buffer::MetricsBuffer;
+use crate::buffer::{MetricsBuffer, with_upload_retries};
+use crate::memory::{MemoryFiles, memory_limit};
+use crate::server::Api;
+
+const BYTES_PER_MEGABYTE: usize = 1024 * 1024;
 
 const DEFAULT_PORT: u16 = 3000;
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The same as the default of nginx, `client_max_body_size 1m`.
+const DEFAULT_MAX_BODY_SIZE: usize = 1024 * 1024;
+
+/// Long enough for the largest request on a slow network: an attempt that is cut off too early
+/// is sent again, and CloudWatch then counts metrics twice if the first one did arrive.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
     init_logging(log_levels(env::var_os("DEBUG")));
 
-    let aws_config = aws_config::load_defaults(BehaviorVersion::latest()).await;
-    let client = aws_sdk_cloudwatch::Client::new(&aws_config);
+    // Limits every attempt to reach AWS, so that a call that hangs is given up and retried.
+    // The SDK adds its own default for connecting.
+    let request_timeout = request_timeout(env::var("CLOUDWATCH_REQUEST_TIMEOUT").ok());
+    let timeouts = TimeoutConfig::builder().operation_attempt_timeout(request_timeout);
+    let aws_config = aws_config::defaults(BehaviorVersion::latest())
+        .timeout_config(timeouts.build())
+        .load()
+        .await;
+    let client_config = with_upload_retries((&aws_config).into()).build();
+    let client = aws_sdk_cloudwatch::Client::from_conf(client_config);
     let flush_interval = flush_interval(env::var("METRICS_FLUSH_INTERVAL").ok());
-    let buffer = MetricsBuffer::new(client, flush_interval);
+    let configured_megabytes = positive_number(env::var("MEMORY_LIMIT").ok());
+    let memory_limit = memory_limit(configured_megabytes, &MemoryFiles::default());
+    let api = Api {
+        buffer: MetricsBuffer::new(client, flush_interval, memory_limit),
+        max_body_size: max_body_size(env::var("MAX_BODY_SIZE").ok()),
+    };
 
     let port = port(env::var("PORT").ok())?;
     let listener = listen(port).await?;
     let shutdown = shutdown_signal();
-    info!(port, "Server listening");
+    let memory_limit_megabytes = memory_limit.map(|bytes| bytes / BYTES_PER_MEGABYTE);
+    info!(port, memory_limit_megabytes, "Server listening");
 
-    run(listener, buffer, shutdown).await
+    run(listener, api, shutdown).await
 }
 
 /// Serves the API on `listener` until `shutdown` completes, then uploads what is still buffered.
 async fn run(
     listener: TcpListener,
-    buffer: MetricsBuffer,
+    api: Api,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let buffer = Arc::new(buffer);
+    let api = Arc::new(api);
     let (stop_flushing, flushing_stopped) = oneshot::channel::<()>();
     let flusher = tokio::spawn({
-        let buffer = Arc::clone(&buffer);
-        async move { buffer.flush_periodically(flushing_stopped).await }
+        let api = Arc::clone(&api);
+        async move { api.buffer.flush_periodically(flushing_stopped).await }
     });
 
-    server::serve(listener, buffer, shutdown).await;
+    server::serve(listener, api, shutdown).await;
     info!("HTTP server closed");
 
     // Dropping the sender ends the flush loop, which uploads what is still buffered.
@@ -104,10 +132,26 @@ fn port(variable: Option<String>) -> io::Result<u16> {
 /// The interval for the value of `METRICS_FLUSH_INTERVAL` in milliseconds, or the default one
 /// when it is unset, zero, or not a number.
 fn flush_interval(variable: Option<String>) -> Duration {
+    positive_number(variable).map_or(DEFAULT_FLUSH_INTERVAL, Duration::from_millis)
+}
+
+/// How long one attempt to upload may take, for the value of `CLOUDWATCH_REQUEST_TIMEOUT` in
+/// milliseconds, or the default when it is unset, zero, or not a number.
+fn request_timeout(variable: Option<String>) -> Duration {
+    positive_number(variable).map_or(DEFAULT_REQUEST_TIMEOUT, Duration::from_millis)
+}
+
+/// The largest request body in bytes for the value of `MAX_BODY_SIZE`, or the default when it
+/// is unset, zero, or not a number.
+fn max_body_size(variable: Option<String>) -> usize {
+    positive_number(variable).unwrap_or(DEFAULT_MAX_BODY_SIZE)
+}
+
+/// The value of a variable that holds a number above zero.
+fn positive_number<T: FromStr + PartialOrd + Default>(variable: Option<String>) -> Option<T> {
     variable
-        .and_then(|millis| millis.parse().ok())
-        .filter(|&millis| millis > 0)
-        .map_or(DEFAULT_FLUSH_INTERVAL, Duration::from_millis)
+        .and_then(|number| number.parse().ok())
+        .filter(|number| *number > T::default())
 }
 
 /// Listens on every interface: IPv6 and IPv4 together where the host has IPv6, IPv4 otherwise.

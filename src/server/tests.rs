@@ -14,8 +14,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::serve;
-use crate::buffer::MetricsBuffer;
+use super::{Api, serve};
 use crate::test_support::{FakeCloudWatch, Logs, Upload};
 
 const CORS_HEADERS: [(&str, &str); 3] = [
@@ -38,7 +37,7 @@ const HEALTHCHECK: &str = "GET /healthcheck HTTP/1.1\r\nHost: gateway\r\nConnect
 /// The gateway serving on a local socket, in front of a fake CloudWatch API.
 struct Server {
     cloudwatch: FakeCloudWatch,
-    buffer: Arc<MetricsBuffer>,
+    api: Arc<Api>,
     address: SocketAddr,
     stop: oneshot::Sender<()>,
     serving: JoinHandle<()>,
@@ -46,21 +45,27 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
-        Self::start_on(listener.expect("a local port is free"))
+        Self::start_with(|api| api).await
     }
 
-    fn start_on(listener: TcpListener) -> Self {
+    /// Starts a server whose limits are the ones `limit` puts on an API without any.
+    async fn start_with(limit: impl FnOnce(Api) -> Api) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let cloudwatch = FakeCloudWatch::accepting();
-        let buffer = Arc::new(cloudwatch.buffer());
+        let api = limit(cloudwatch.api());
+        Self::start_on(listener.expect("a local port is free"), cloudwatch, api)
+    }
+
+    fn start_on(listener: TcpListener, cloudwatch: FakeCloudWatch, api: Api) -> Self {
+        let api = Arc::new(api);
         let address = listener.local_addr().expect("listener has an address");
         let (stop, stopped) = oneshot::channel::<()>();
-        let serving = tokio::spawn(serve(listener, Arc::clone(&buffer), async {
+        let serving = tokio::spawn(serve(listener, Arc::clone(&api), async {
             let _ = stopped.await;
         }));
         Self {
             cloudwatch,
-            buffer,
+            api,
             address,
             stop,
             serving,
@@ -94,7 +99,7 @@ impl Server {
     /// Flushes the buffer and returns everything uploaded so far.
     async fn uploads(&self) -> Vec<Upload> {
         // A stop signal that has already fired makes this a single, final flush.
-        self.buffer.flush_periodically(async {}).await;
+        self.api.buffer.flush_periodically(async {}).await;
         self.cloudwatch.uploads()
     }
 
@@ -399,6 +404,97 @@ async fn rejects_a_batch_with_invalid_payloads_but_buffers_the_valid_ones() {
 }
 
 #[tokio::test]
+async fn refuses_a_body_that_is_larger_than_the_limit() {
+    let payload = valid_payload("Requests").to_string();
+    let batch = format!("[{payload}]");
+    let server = Server::start_with(|api| Api {
+        max_body_size: batch.len(),
+        ..api
+    })
+    .await;
+
+    let accepted = [
+        server.post("/metrics", &payload).await,
+        server.post("/batch", &batch).await,
+    ];
+    let refused = [
+        server.post("/metrics", format!("{payload}   ")).await,
+        server.post("/batch", format!("{batch} ")).await,
+    ];
+
+    for reply in accepted {
+        assert!(reply.is_empty_with_status(202));
+    }
+    for reply in refused {
+        assert_eq!(reply.status, 413);
+        assert_eq!(
+            reply.error(),
+            format!(
+                "The request body must be at most {} bytes long",
+                batch.len()
+            )
+        );
+        assert!(reply.has_cors_headers());
+    }
+    let uploads = server.uploads().await;
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].metric_count(), 2, "only the accepted requests");
+}
+
+#[tokio::test]
+async fn refuses_metrics_that_do_not_fit_into_the_memory_limit() {
+    let payload = valid_payload("Requests").to_string();
+    let batch = format!("[{payload}]");
+    // While a request is parsed it takes 32 times its size. The limit has room for that, and
+    // for the metric an earlier request has left in the buffer, which takes some 300 bytes,
+    // but not for the metrics of two earlier requests.
+    let memory_limit = 32 * batch.len() + 300;
+    let cloudwatch = FakeCloudWatch::accepting();
+    let api = Api {
+        buffer: cloudwatch.buffer_limited_to(memory_limit),
+        ..cloudwatch.api()
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+    let server = Server::start_on(listener.expect("a local port is free"), cloudwatch, api);
+
+    // One byte more than the largest body the limit has room for.
+    let padding = memory_limit / 32 + 1 - payload.len();
+    let never_fitting = server
+        .post("/metrics", format!("{payload}{}", " ".repeat(padding)))
+        .await;
+    let accepted = [
+        server.post("/metrics", &payload).await,
+        server.post("/batch", &batch).await,
+    ];
+    let refused = [
+        server.post("/metrics", &payload).await,
+        server.post("/batch", &batch).await,
+    ];
+    let healthcheck = server.send("GET", "/healthcheck", "").await;
+    let uploads = server.uploads().await;
+    let accepted_again = server.post("/metrics", &payload).await;
+
+    for reply in accepted {
+        assert!(reply.is_empty_with_status(202));
+    }
+    for reply in [never_fitting].into_iter().chain(refused) {
+        assert_eq!(reply.status, 507);
+        assert_eq!(reply.error(), "Not enough memory to buffer more metrics");
+        assert!(reply.has_cors_headers());
+    }
+    assert_eq!(
+        healthcheck.status, 200,
+        "the gateway still counts as healthy"
+    );
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].metric_count(), 2, "only the accepted requests");
+    assert!(
+        accepted_again.is_empty_with_status(202),
+        "the upload made room"
+    );
+}
+
+#[tokio::test]
 async fn drops_a_request_whose_body_is_cut_short_and_keeps_serving() {
     let logs = Logs::capture();
     let server = Server::start().await;
@@ -459,7 +555,7 @@ async fn finishes_a_request_in_flight_before_it_stops() {
 
     let Server {
         cloudwatch,
-        buffer,
+        api,
         stop,
         serving,
         ..
@@ -477,7 +573,7 @@ async fn finishes_a_request_in_flight_before_it_stops() {
         response.starts_with("HTTP/1.1 202 Accepted\r\n"),
         "response: {response}"
     );
-    buffer.flush_periodically(async {}).await;
+    api.buffer.flush_periodically(async {}).await;
     assert!(cloudwatch.uploads()[0].contains("InFlight"));
 }
 
@@ -522,7 +618,9 @@ async fn keeps_running_when_accepting_a_connection_fails() {
     sent.expect("datagram is sent");
     let listener = std::net::TcpListener::from(OwnedFd::from(socket));
     let listener = TcpListener::from_std(listener).expect("listener is registered");
-    let server = Server::start_on(listener);
+    let cloudwatch = FakeCloudWatch::accepting();
+    let api = cloudwatch.api();
+    let server = Server::start_on(listener, cloudwatch, api);
 
     let retried = timeout(PATIENCE, async {
         while logs.lines_with("Failed to accept a connection").len() < 2 {

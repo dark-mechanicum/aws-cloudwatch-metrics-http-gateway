@@ -3,22 +3,18 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::process::Output;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use support::{Gateway, free_port, gateway_command};
+use support::{Gateway, UPLOAD_ACCEPTED, free_port, gateway_command, read_request};
 
 const PAYLOAD: &str =
     r#"{"Namespace":"MyApp","MetricData":[{"MetricName":"ViaRealHttp","Unit":"Count","Value":1}]}"#;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// What CloudWatch answers to a successful `PutMetricData`: an empty CBOR map.
-const UPLOAD_ACCEPTED: &[u8] = b"HTTP/1.1 200 OK\r\nsmithy-protocol: rpc-v2-cbor\r\n\
-    content-type: application/cbor\r\ncontent-length: 1\r\n\r\n\xa0";
 
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
@@ -37,36 +33,31 @@ fn post_metric(gateway: &Gateway) {
 /// A local endpoint that stands in for CloudWatch: it accepts the first upload and hands over
 /// its head and body.
 fn cloudwatch_endpoint() -> (String, Receiver<(String, Vec<u8>)>) {
+    cloudwatch_endpoint_ignoring(0)
+}
+
+/// A local endpoint that stands in for CloudWatch: it leaves the first `ignored` uploads
+/// without an answer, then accepts one upload and hands over its head and body.
+fn cloudwatch_endpoint_ignoring(ignored: usize) -> (String, Receiver<(String, Vec<u8>)>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local port is free");
     let address = listener.local_addr().expect("listener has an address");
     let (uploads, received) = mpsc::channel();
     thread::spawn(move || {
+        let mut unanswered = Vec::new();
+        for _ in 0..ignored {
+            let (stream, _) = listener.accept().expect("gateway connects");
+            read_request(&mut BufReader::new(&stream)).expect("upload is complete");
+            // Kept open: the gateway is left waiting for an answer that never comes.
+            unanswered.push(stream);
+        }
         let (mut stream, _) = listener.accept().expect("gateway connects");
-        let upload = read_request(&mut BufReader::new(&stream));
+        let upload = read_request(&mut BufReader::new(&stream)).expect("upload is complete");
         stream.write_all(UPLOAD_ACCEPTED).expect("answer is sent");
         uploads
             .send(upload)
             .expect("test is waiting for the upload");
     });
     (format!("http://{address}"), received)
-}
-
-/// Reads one HTTP request with a `Content-Length` body.
-fn read_request(stream: &mut impl BufRead) -> (String, Vec<u8>) {
-    let mut head = String::new();
-    while !head.ends_with("\r\n\r\n") {
-        let read = stream.read_line(&mut head).expect("request head is read");
-        assert_ne!(read, 0, "request head is complete");
-    }
-    let content_length = head
-        .lines()
-        .filter_map(|line| line.split_once(": "))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| value.parse::<usize>().expect("content length is a number"))
-        .expect("request has a content length");
-    let mut body = vec![0; content_length];
-    stream.read_exact(&mut body).expect("request body is read");
-    (head, body)
 }
 
 fn contains(haystack: &[u8], needle: &str) -> bool {
@@ -160,6 +151,68 @@ fn uploads_buffered_metrics_before_it_exits() {
         .try_recv()
         .expect("the metric was uploaded before the exit");
     assert!(contains(&body, "ViaRealHttp"));
+}
+
+#[test]
+fn sends_an_upload_again_when_cloudwatch_does_not_answer_in_time() {
+    // More attempts than the three the AWS SDK makes when it is left at its default.
+    let (endpoint, uploads) = cloudwatch_endpoint_ignoring(4);
+    let gateway = Gateway::start_with(&[
+        ("AWS_ENDPOINT_URL", &endpoint),
+        ("METRICS_FLUSH_INTERVAL", "100"),
+        ("CLOUDWATCH_REQUEST_TIMEOUT", "200"),
+    ]);
+
+    post_metric(&gateway);
+    let upload = uploads.recv_timeout(UPLOAD_TIMEOUT);
+
+    let (_, body) = upload.expect("the metric is uploaded a fifth time");
+    assert!(contains(&body, "ViaRealHttp"));
+    let logs = stdout(&gateway.stop());
+    assert!(logs.contains(r#""metrics":1,"requests":1"#), "logs: {logs}");
+    assert!(!logs.contains("Rejected request"), "logs: {logs}");
+}
+
+#[test]
+fn refuses_a_body_larger_than_the_configured_size() {
+    let gateway = Gateway::start_with(&[("MAX_BODY_SIZE", "100")]);
+
+    let fitting = gateway.send("POST", "/metrics", PAYLOAD);
+    let too_large = gateway.send("POST", "/metrics", &format!("{PAYLOAD}{}", " ".repeat(100)));
+
+    assert_eq!(fitting.expect("gateway answers").status().as_u16(), 202);
+    assert_eq!(too_large.expect("gateway answers").status().as_u16(), 413);
+    assert!(gateway.stop().status.success());
+}
+
+#[test]
+fn refuses_metrics_once_the_buffered_ones_reach_the_memory_limit() {
+    // Every request has a namespace of its own, so no batch fills up and nothing is uploaded
+    // before the flush interval. A request takes almost a megabyte while it is parsed, and
+    // its 900 metrics take a quarter of one afterwards, so the sixth request does not fit.
+    let gateway = Gateway::start_with(&[("MEMORY_LIMIT", "2")]);
+    let metric = r#"{"MetricName":"M","Unit":"None"}"#;
+    let metrics = vec![metric; 900].join(",");
+    let payload =
+        |request: usize| format!(r#"{{"Namespace":"App{request}","MetricData":[{metrics}]}}"#);
+
+    let statuses: Vec<u16> = (0..7)
+        .map(|request| gateway.send("POST", "/metrics", &payload(request)))
+        .map(|response| response.expect("gateway answers").status().as_u16())
+        .collect();
+    let healthcheck = gateway.send("GET", "/healthcheck", "");
+
+    assert_eq!(statuses, [202, 202, 202, 202, 202, 507, 507]);
+    assert_eq!(healthcheck.expect("gateway answers").status().as_u16(), 200);
+    let logs = stdout(&gateway.stop());
+    assert!(
+        logs.contains(r#""memory_limit_megabytes":2,"#),
+        "logs: {logs}"
+    );
+    assert!(
+        logs.contains(r#""message":"Memory limit reached, refused requests","requests":2,"#),
+        "logs: {logs}"
+    );
 }
 
 #[test]
