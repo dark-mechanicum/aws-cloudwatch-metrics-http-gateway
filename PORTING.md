@@ -86,8 +86,47 @@ Other differences that are part of the "may differ" list:
 Deliberately left out of the port, so that every difference above stays attributable to it:
 
 - Anchor the namespace pattern; validate `Timestamp` and `StatisticValues` and answer 400.
-- Limit the size of request bodies.
 - Run the container as a non-root user.
+
+## Changes after the port
+
+Made on 2026-12-01 to keep the gateway working under load. They replace what the sections
+above say about the same subjects. The README describes them for users.
+
+| Subject | At the time of the port | Now |
+| --- | --- | --- |
+| Request body size | No limit | `MAX_BODY_SIZE`, 1 MB by default; larger bodies get 413 |
+| More than 1000 metrics in `MetricData` | 400 | Accepted; the buffer splits them into CloudWatch requests. The corpus case `1001 metrics` is marked `diverges` |
+| A batch of 1000 metrics | Waited for the flush interval | Uploaded at once |
+| Size of a CloudWatch request | Limited to 1000 metrics | Also limited to an estimated 1 MB |
+| Memory | Not limited | `MEMORY_LIMIT`; requests that do not fit get 507 |
+| A CloudWatch request that fails | Dropped after the 3 attempts of the SDK | Sent again up to 10 times with growing delays, each attempt limited by `CLOUDWATCH_REQUEST_TIMEOUT`. The retry quota of the SDK is switched off, so that an outage does not end the retries early |
+| Upload log line | One per flush, counting every request it sent | One per flush interval, counting the requests CloudWatch accepted |
+| Freed memory | Stayed with the process (glibc) | Returned to the system every 10 seconds with `malloc_trim` |
+
+Measured in the Docker image on Linux arm64, 16 CPUs, with a local stand-in for CloudWatch:
+
+- Without `malloc_trim`, twenty bursts that each filled a limit of 100 MB left the process at
+  500 MB. With it the process peaked at 153 MB and was back below 20 MB after every burst.
+- A parsed JSON body takes 19 to 31 times its size while it is parsed (`serde_json::Value`).
+  The gateway sets 32 times the body size aside for every request it parses, which is what
+  keeps requests that arrive together from using more memory than there is.
+- In a container of 256 MB without swap, 32 clients sending requests of 1 MB each got the
+  gateway killed for lack of memory at a limit of 40% of the container, and at 30% the
+  process reached 240 MB. The default is therefore 25%, where it peaked at 146 MB.
+
+Verified after these changes, on macOS arm64 (Rust 1.96.0) and in a Linux arm64 container
+(nightly 1.102):
+
+```
+cargo clippy --all-targets --all-features   no warnings
+cargo fmt --check                           clean
+cargo test                                  107 passed: 97 unit, 9 process, 1 parity
+```
+
+The corpus replays 105 of its 107 cases. Lines, functions, regions and branches (66 of 66)
+are covered 100% on both systems. 26 deliberate bugs were put into the new code one at a
+time, and the tests failed for all of them.
 
 ## Verification
 

@@ -14,7 +14,10 @@ use tokio::signal::unix::SignalKind;
 use tokio::sync::oneshot;
 use tracing::Level;
 
-use super::{flush_interval, listen, log_levels, port, run, shutdown_signal, signal_handler};
+use super::{
+    flush_interval, listen, log_levels, max_body_size, port, positive_number, request_timeout, run,
+    shutdown_signal, signal_handler,
+};
 use crate::test_support::{FakeCloudWatch, Logs};
 
 const GATEWAY: &str = env!("CARGO_CRATE_NAME");
@@ -76,6 +79,65 @@ fn flushes_every_30_seconds_unless_the_variable_holds_positive_milliseconds() {
             expected,
             "METRICS_FLUSH_INTERVAL: {value:?}"
         );
+    }
+}
+
+#[test]
+fn gives_an_upload_attempt_30_seconds_unless_the_variable_holds_positive_milliseconds() {
+    let default = Duration::from_secs(30);
+    let cases = [
+        (None, default),
+        (variable("200"), Duration::from_millis(200)),
+        (variable("60000"), Duration::from_secs(60)),
+        (variable(""), default),
+        (variable("0"), default),
+        (variable("-5"), default),
+        (variable("30s"), default),
+    ];
+    for (value, expected) in cases {
+        assert_eq!(
+            request_timeout(value.clone()),
+            expected,
+            "CLOUDWATCH_REQUEST_TIMEOUT: {value:?}"
+        );
+    }
+}
+
+#[test]
+fn accepts_bodies_of_one_megabyte_unless_the_variable_holds_positive_bytes() {
+    let default = 1024 * 1024;
+    let cases = [
+        (None, default),
+        (variable("1"), 1),
+        (variable("10485760"), 10 * 1024 * 1024),
+        (variable(""), default),
+        (variable("0"), default),
+        (variable("-1"), default),
+        (variable("1m"), default),
+        (variable("1.5"), default),
+    ];
+    for (value, expected) in cases {
+        assert_eq!(
+            max_body_size(value.clone()),
+            expected,
+            "MAX_BODY_SIZE: {value:?}"
+        );
+    }
+}
+
+#[test]
+fn takes_a_memory_limit_only_from_a_variable_that_holds_positive_megabytes() {
+    let cases = [
+        (None, None),
+        (variable("512"), Some(512)),
+        (variable(""), None),
+        (variable("0"), None),
+        (variable("-512"), None),
+        (variable("512MB"), None),
+    ];
+    for (value, expected) in cases {
+        let limit: Option<usize> = positive_number(value.clone());
+        assert_eq!(limit, expected, "MEMORY_LIMIT: {value:?}");
     }
 }
 
@@ -155,7 +217,7 @@ async fn serves_until_shutdown_and_then_uploads_what_is_buffered() {
     let listener = listener.expect("a local port is free");
     let address = listener.local_addr().expect("listener has an address");
     let (shutdown, shutdown_requested) = oneshot::channel::<()>();
-    let running = tokio::spawn(run(listener, cloudwatch.buffer(), async {
+    let running = tokio::spawn(run(listener, cloudwatch.api(), async {
         let _ = shutdown_requested.await;
     }));
 

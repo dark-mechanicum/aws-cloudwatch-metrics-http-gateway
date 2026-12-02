@@ -15,7 +15,6 @@ use tracing::warn;
 
 const MIN_TEXT_LENGTH: usize = 1;
 const MAX_TEXT_LENGTH: usize = 255;
-const MAX_METRICS_PER_PAYLOAD: usize = 1000;
 const MAX_DIMENSIONS_PER_METRIC: usize = 30;
 
 /// Units accepted in `MetricData[].Unit`, in the order validation errors list them.
@@ -97,8 +96,9 @@ impl Parser {
         self.text(json, path, has_non_colon_character)
     }
 
+    /// A payload may carry any number of metrics that fits the request body: the buffer splits
+    /// them into the requests CloudWatch accepts.
     fn metric_data(&mut self, json: Value, path: Path) -> Option<Vec<MetricDatum>> {
-        self.limit_items(&json, path, MAX_METRICS_PER_PAYLOAD);
         self.array(json, path, Self::metric_datum)
     }
 

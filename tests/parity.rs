@@ -45,7 +45,8 @@ enum Parity {
     Exact,
     /// The error text came from the JavaScript runtime, so only its shape is compared.
     ErrorWording,
-    /// A documented difference on input that Rust cannot represent; the case is not replayed.
+    /// A difference that `PORTING.md` documents: input that Rust cannot represent, or a rule
+    /// that was dropped on purpose. The case is not replayed.
     Diverges,
 }
 

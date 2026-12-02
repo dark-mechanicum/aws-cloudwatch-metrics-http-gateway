@@ -231,29 +231,27 @@ fn rejects_metric_data_that_is_not_an_array() {
 }
 
 #[test]
-fn accepts_at_most_1000_metrics() {
+fn accepts_more_metrics_than_one_cloudwatch_request_holds() {
     let datum = datum_with("Value", json!(1));
 
-    let accepted = metrics(json!(vec![datum.clone(); 1000]));
-    let rejected = errors(payload(json!(vec![datum; 1001])));
+    let accepted = metrics(json!(vec![datum; 2500]));
 
-    assert_eq!(accepted.len(), 1000);
-    assert_eq!(
-        rejected,
-        ["The 'MetricData' field must contain less than or equal to 1000 items."]
-    );
+    assert_eq!(accepted.len(), 2500);
 }
 
 #[test]
 fn validates_the_items_of_an_array_that_is_too_long() {
-    let mut metric_data = vec![datum_with("Value", json!(1)); 1001];
-    metric_data[1000] = json!(5);
+    let mut dimensions = vec![json!({ "Name": "Service", "Value": "Users" }); 31];
+    dimensions[30] = json!(5);
 
     let expected = [
-        "The 'MetricData' field must contain less than or equal to 1000 items.",
-        "The 'MetricData[1000]' must be an Object.",
+        "The 'MetricData[0].Dimensions' field must contain less than or equal to 30 items.",
+        "The 'MetricData[0].Dimensions[30]' must be an Object.",
     ];
-    assert_eq!(errors(payload(json!(metric_data))), expected);
+    assert_eq!(
+        datum_errors(datum_with("Dimensions", json!(dimensions))),
+        expected
+    );
 }
 
 #[test]
