@@ -4,17 +4,60 @@ on:
   release:
     types:
       - published
+  # Every day at 05:17 UTC: publishes the latest release again once its base image has changed
+  schedule:
+    - cron: "17 5 * * *"
+  # Publishes the latest release again right away
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# One run at a time: a scheduled run that started before a release must not finish after it
+# and move latest back to the previous version
+concurrency: publish-docker-image
+
 env:
   IMAGE: akazakou/aws-cloudwatch-metrics-http-gateway
-  VERSION: ${{ github.event.release.tag_name }}
+  # The base image of the final stage in the Dockerfile
+  BASE_IMAGE: gcr.io/distroless/cc-debian13
 
 jobs:
+  plan:
+    name: Decide what to publish
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ github.event_name != 'schedule' || steps.base.outputs.changed == 'true' }}
+    steps:
+      # A release publishes its own tag. Every other run publishes the latest release again.
+      - name: Find the version to publish
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="${RELEASE_TAG:-$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName)}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      # The provenance of the published image names the digest of the base image it was built
+      # from. Once the base image tag points to another digest, the published image is outdated.
+      - name: Check whether the base image has changed
+        id: base
+        if: github.event_name == 'schedule'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          base_digest="$(docker buildx imagetools inspect "${BASE_IMAGE}" --format '{{json .Manifest}}' | jq --raw-output .digest)"
+          provenance="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Provenance}}')"
+          if [[ "${provenance}" != *"${base_digest#sha256:}"* ]]; then
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+          fi
+
   build-and-push:
     name: Build and push Docker Image (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
     # Each architecture is built on a runner of that architecture
     strategy:
       matrix:
@@ -24,9 +67,14 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
+      # The sources of the release, also when the run was not started by it
       - name: Check out the repo
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.VERSION }}
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v4
@@ -50,8 +98,12 @@ jobs:
 
   publish:
     name: Publish the multi-platform image
-    needs: build-and-push
+    needs:
+      - plan
+      - build-and-push
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - name: Check out the repo
         uses: actions/checkout@v7
@@ -71,7 +123,9 @@ jobs:
             "${IMAGE}:${VERSION}-amd64" \
             "${IMAGE}:${VERSION}-arm64"
 
+      # Only a release changes the description. The other events do not carry it either.
       - name: Update Docker Hub Repository Description
+        if: github.event_name == 'release'
         uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
