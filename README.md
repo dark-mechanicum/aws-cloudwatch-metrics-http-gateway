@@ -33,6 +33,8 @@ docker run --env-file ~/.env --rm -p 3000:3000 akazakou/aws-cloudwatch-metrics-h
 
 This will allow you to run the application in a Docker container without needing to manually build the image.
 
+The image of the latest release is built again whenever its base image gets an update, so `latest` and the tag of that version always carry the current fixes of the base image. Pull by digest if you need an image that never changes.
+
 ## Source Code
 
 The source code for this application is available on GitHub. You can clone the repository, explore the code, and contribute to the project:
